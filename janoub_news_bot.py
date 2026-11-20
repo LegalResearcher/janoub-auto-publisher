@@ -347,8 +347,7 @@ def send_to_telegram(title: str, article_url: str) -> bool:
     text = (
         f"{title}\n\n"
         f'أقرأ التفاصيل من "الجنوب فويس": {article_url}\n\n'
-        f"📲 تابعونا على:  ⤵\n\n"
-        f"✅ تيليجرام: https://t.me/aljnoubvoice"
+        f"تابعوا تحديثات الجنوب فويس عبر تيليجرام: https://t.me/aljnoubvoice"
     )
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHANNEL_ID, "text": text}
