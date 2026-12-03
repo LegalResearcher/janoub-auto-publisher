@@ -217,7 +217,7 @@ NO_IMAGE_CATEGORIES = {"أسعار العملات والذهب"}
 DEFAULT_OPINION_AUTHOR = "كتّاب عدن تايم"
 
 # نص يوضع بحقل source للتمييز بين المحتوى الخاص والمسحوب
-SOURCE_LABEL = "الجنوب فويس | متابعات"
+SOURCE_LABEL = "الجنوب فويس - خاص"
 
 TABLE_NAME = "posts"
 MAX_RETRIES = 6
