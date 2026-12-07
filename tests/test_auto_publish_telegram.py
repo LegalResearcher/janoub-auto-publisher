@@ -89,6 +89,10 @@ class AutoPublishTelegramTests(unittest.TestCase):
 
         record = mocked["sb_insert"].call_args.args[0]
         self.assertEqual(record["external_video_url"], "https://youtu.be/video123")
+        self.assertEqual(record["published_at"], self._item()["pub_date"].isoformat())
+        content_updated_at = datetime.fromisoformat(record["content_updated_at"])
+        self.assertEqual(content_updated_at.tzinfo, timezone.utc)
+        self.assertNotEqual(record["content_updated_at"], record["published_at"])
         self.assertNotIn("https://youtu.be/video123", record["title"])
         self.assertNotIn("https://youtu.be/video123", record["excerpt"])
         self.assertNotIn("https://youtu.be/video123", record["content"])

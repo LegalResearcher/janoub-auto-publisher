@@ -1,6 +1,7 @@
 import fcntl
 import os
 import sys
+from datetime import datetime, timezone
 
 # ══════════════════════════════════════════════════════════════════════
 #  🔒 نفس آلية القفل المستخدمة بسكربت حصاد اليوم (auto_publish_alittihad_
@@ -528,6 +529,7 @@ def run():
             "created_at": item_date,
             "published_at": item_date,
             "updated_at": item_date,
+            "content_updated_at": datetime.now(timezone.utc).isoformat(),
             "image_url": image_url,
             "thumbnail_image": image_url_square,
             "external_video_url": it.get("_telegram_video_url"),

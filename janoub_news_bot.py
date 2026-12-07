@@ -4216,6 +4216,7 @@ def main():
             "created_at": created_updated,
             "published_at": created_updated if record_status == "published" else None,
             "updated_at": created_updated,
+            "content_updated_at": datetime.now(timezone.utc).isoformat(),
             "image_url": image_url,
             "thumbnail_image": image_url_square,
             # ✅ يملآن الآن تلقائياً بكل خبر (كانا فارغين إلا بالنشر اليدوي عبر
