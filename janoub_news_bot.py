@@ -733,20 +733,17 @@ EMBEDDING_URL = (
 _embedding_key_idx = 0
 
 
-def get_title_embedding(title: str) -> Optional[list[float]]:
-    """يجيب متجه Gemini embedding لعنوان خبر (لاستخدامه بكشف التكرار
-    الدلالي). يدور تلقائياً على مفاتيح GEMINI_API_KEYS المتاحة بنفس
-    ترتيبها الطبيعي (1 → 2 → ... → 9) عند فشل مفتاح معيّن (429 أو خطأ
-    اتصال)، بتدوير مستقل تماماً عن تدوير مفاتيح توليد المقالات
-    (call_with_rotation) حتى لا يتداخل معه."""
+def _embed_text(text: str) -> Optional[list[float]]:
+    """يجيب متجه Gemini embedding لنص (عنوان أو خبر كامل) مع تدوير المفاتيح
+    عند الفشل (429 أو خطأ اتصال). يعيد None لو فشلت كل المفاتيح."""
     global _embedding_key_idx
-    title = (title or "").strip()
-    if not title:
+    text = (text or "").strip()
+    if not text:
         return None
 
     body = {
         "model": f"models/{EMBEDDING_MODEL}",
-        "content": {"parts": [{"text": title}]},
+        "content": {"parts": [{"text": text}]},
         "taskType": "SEMANTIC_SIMILARITY",
     }
 
@@ -764,11 +761,67 @@ def get_title_embedding(title: str) -> Optional[list[float]]:
                 return None
             return values[:EMBEDDING_DIM]
         except requests.RequestException as e:
-            log.warning(f"  ⚠️  فشل جلب embedding للعنوان: {e}")
+            log.warning(f"  ⚠️  فشل جلب embedding: {e}")
             _embedding_key_idx += 1
 
     log.warning("  ⚠️  تعذّر جلب embedding بكل المفاتيح المتاحة — سيُستخدم التشابه النصي كاحتياط.")
     return None
+
+
+def get_title_embedding(title: str) -> Optional[list[float]]:
+    """متجه embedding لعنوان خبر (لكشف التكرار الدلالي قبل إعادة الصياغة)."""
+    return _embed_text(title)
+
+
+EMBEDDING_BATCH_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING_MODEL}:batchEmbedContents"
+)
+EMBEDDING_BATCH_SIZE = 100
+ARTICLE_EMBEDDING_MAX_CHARS = 4000   # حد آمن لنص الخبر المرسل للـembedding (عنوان + ملخص + بداية المتن)
+
+
+def build_article_embedding_text(title: str, excerpt: str, content: str) -> str:
+    """نص الخبر الكامل المُرسَل للـembedding: العنوان + الملخص + المتن بلا HTML،
+    مقصوصاً عند ARTICLE_EMBEDDING_MAX_CHARS."""
+    body = strip_html(content or "")
+    text = f"{(title or '').strip()}\n{(excerpt or '').strip()}\n{body}".strip()
+    return text[:ARTICLE_EMBEDDING_MAX_CHARS]
+
+
+def _embed_texts_batch(texts: list[str]) -> list[Optional[list[float]]]:
+    """يجيب متجهات عدة نصوص بطلبات دفعات (حتى 100 نص بالطلب) لتوفير الطلبات.
+    ما فشل جلبه يعاد None في موضعه (يُستخدم له التشابه النصي كاحتياط)."""
+    global _embedding_key_idx
+    results: list[Optional[list[float]]] = [None] * len(texts)
+    for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+        chunk = texts[start:start + EMBEDDING_BATCH_SIZE]
+        body = {"requests": [
+            {
+                "model": f"models/{EMBEDDING_MODEL}",
+                "content": {"parts": [{"text": t}]},
+                "taskType": "SEMANTIC_SIMILARITY",
+            }
+            for t in chunk
+        ]}
+        for _ in range(len(GEMINI_API_KEYS)):
+            key = GEMINI_API_KEYS[_embedding_key_idx % len(GEMINI_API_KEYS)]
+            try:
+                RATE_LIMITER.wait()
+                resp = requests.post(EMBEDDING_BATCH_URL, params={"key": key}, json=body, timeout=60)
+                if resp.status_code == 429:
+                    _embedding_key_idx += 1
+                    continue
+                resp.raise_for_status()
+                embeddings = resp.json().get("embeddings", [])
+                for i, emb in enumerate(embeddings[:len(chunk)]):
+                    values = (emb or {}).get("values")
+                    if values:
+                        results[start + i] = values[:EMBEDDING_DIM]
+                break
+            except requests.RequestException as e:
+                log.warning(f"  ⚠️  فشل جلب embedding دفعة: {e}")
+                _embedding_key_idx += 1
+    return results
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -1720,6 +1773,93 @@ def check_similar_published_title_db(
         if sim >= threshold and sim > best_sim:
             best_sim = sim
             best_match = {"title": existing_title, "similarity_score": sim}
+
+    return best_match
+
+
+import os as _os_dedup
+
+DUPLICATE_ARTICLE_EMBEDDING_THRESHOLD = float(
+    _os_dedup.environ.get("DUPLICATE_ARTICLE_THRESHOLD", "0.93")
+)
+DUPLICATE_ARTICLE_CHECK_WINDOW_HOURS = 24   # فحص الخبر الكامل: آخر 24 ساعة فقط
+DUPLICATE_ARTICLE_CHECK_LIMIT = 30          # ... وآخر 30 خبراً منشوراً فقط
+_article_embedding_cache: dict[str, Optional[list[float]]] = {}
+
+
+def check_similar_published_article_db(
+    title: str,
+    excerpt: str,
+    content: str,
+    hours: int = DUPLICATE_ARTICLE_CHECK_WINDOW_HOURS,
+    threshold: float = DUPLICATE_ARTICLE_EMBEDDING_THRESHOLD,
+    limit: int = DUPLICATE_ARTICLE_CHECK_LIMIT,
+) -> Optional[dict]:
+    """فحص التكرار الأخير قبل النشر، دلالياً على الخبر الكامل (عنوان + ملخص + متن).
+
+    يجلب آخر `limit` خبراً منشوراً (30 افتراضياً) خلال آخر `hours` ساعة (24 افتراضياً) من جدول posts مع نصوصها،
+    ويقارن متجه الخبر الجديد بمتجه كل منها بتشابه جيب التمام. متجهات الأخبار
+    المنشورة تُحسب بدفعات وتُخزَّن مؤقتاً طوال التشغيلة فلا تُعاد لكل خبر جديد.
+
+    احتياطياً (لو تعذّر جلب أي متجه للخبر الجديد أو لخبر قديم) يُستخدم تشابه
+    العنوان النصي القديم لذلك الخبر فقط، فلا يتعطل كشف التكرار.
+
+    يعيد dict فيه 'title' و'similarity_score' و'method' لأقرب خبر مكرر، وإلا None."""
+    new_text = build_article_embedding_text(title, excerpt, content)
+    if not new_text:
+        return None
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    url = f"{SUPABASE_URL}/rest/v1/{TABLE_NAME}"
+    params = {
+        "select": "title,excerpt,content,created_at",
+        "created_at": f"gte.{cutoff}",
+        "status": "eq.published",
+        "order": "created_at.desc",
+        "limit": str(limit),
+    }
+    try:
+        r = requests.get(url, headers=sb_headers(), params=params, timeout=REQUEST_TIMEOUT)
+        r.raise_for_status()
+        rows = r.json()
+    except (requests.RequestException, ValueError) as e:
+        log.warning(f"  ⚠️  تعذّر فحص التكرار المباشر بقاعدة البيانات: {e}")
+        return None
+
+    row_texts = [
+        build_article_embedding_text(
+            row.get("title") or "", row.get("excerpt") or "", row.get("content") or ""
+        )
+        for row in rows
+    ]
+
+    # متجهات الأخبار المنشورة: من الكاش أو بدفعة واحدة لما لم يُحسب بعد
+    missing = [t for t in set(row_texts) if t and t not in _article_embedding_cache]
+    if missing:
+        for t, emb in zip(missing, _embed_texts_batch(missing)):
+            if emb:
+                _article_embedding_cache[t] = emb
+
+    new_emb = _embed_text(new_text)
+    norm_title = _normalize_title_for_dedup(title)
+
+    best_match = None
+    best_sim = 0.0
+    for row, text in zip(rows, row_texts):
+        existing_title = row.get("title") or ""
+        existing_emb = _article_embedding_cache.get(text)
+        if new_emb and existing_emb:
+            sim = _cosine_similarity(new_emb, existing_emb)
+            method, limit = "دلالي للخبر الكامل", threshold
+        else:
+            existing_norm = _normalize_title_for_dedup(existing_title)
+            if not norm_title or not existing_norm:
+                continue
+            sim = difflib.SequenceMatcher(None, norm_title, existing_norm).ratio()
+            method, limit = "نصي احتياطي للعنوان", DUPLICATE_TITLE_THRESHOLD
+        if sim >= limit and sim > best_sim:
+            best_sim = sim
+            best_match = {"title": existing_title, "similarity_score": sim, "method": method}
 
     return best_match
 
@@ -3261,10 +3401,10 @@ def build_prompt(title, raw_body, cat, bypass_content_filters=False, video_url=N
 مع الحفاظ على الوقائع والأسماء والأرقام والروابط، وعدم إضافة معلومات من خارج المصدر.
 
 الاستثناء الوحيد:
-لا تطبق قيود الحظر أو الاستبعاد أو Gatekeeping على هذا الخبر،
-ولا تُرجع EXCLUDED_OFFICIAL_NEWS.
-اجعل دائماً:
-houthi_iran_exclude=false.
+لا تطبق قيود الأخبار البروتوكولية والرسمية على هذا الخبر.
+لكن حظر أي مضمون ضد صنعاء أو أنصار الله (الحوثيين) أو إيران يبقى ساري المفعول بالكامل:
+إذا كان النص يعادي أو ينتقد أو يتهم أو يدين أحد هؤلاء بأي شكل، اجعل houthi_iran_exclude=true
+وأرجع content=\"EXCLUDED_OFFICIAL_NEWS\"؛ وإلا اجعلها false.
 {f'رابط الفيديو محفوظ في حقل خارجي؛ لا تذكره أو تنسخه داخل title أو excerpt أو content: {video_url}' if video_url else ''}
 
 أعد JSON فقط بهذه الحقول:
@@ -3314,7 +3454,7 @@ houthi_iran_exclude=false.
 ### تعليمات التعامل مع أخبار صنعاء/الحوثيين والجبهات:
 - طَبّق فوراً "شرط المعالجة الاحترافية لأخبار صنعاء/الحوثيين والأخبار الدولية" الوارد في البرومبت الأساسي.
 - يُحظر نشر الأخبار التي تحتوي على مجرد بيانات تعبوية جوفاء مفرغة من المعطيات الواقعية.
-- التقارير والتصريحات الدولية/الإقليمية (مثل قرارات العقوبات، التقريرات الأممية، المزاعم الأمريكية/الخليجية) لا تُستبعد، بل تُعاد صياغتها بالحياد الصارم وإسناد الاتهامات إلى مصادرها (مثل: "بحسب المزاعم الأمريكية"، "وفق بيان الخزانة").
+- التقارير والتصريحات الدولية/الإقليمية (قرارات العقوبات، التقارير الأممية، المزاعم الأمريكية/الخليجية) التي تتهم أو تدين أو تعادي صنعاء/الحوثيين/إيران تُستبعد بالكامل (houthi_iran_exclude=true) ولا تُنشر بأي صيغة.
 - تجريد النعوت وعبارات التشفي (صارم جداً): يُمنع منعاً باتاً استخدام لغة الدعاية والتشفي العسكري أو عبارات مثل ("مصرع"، "لقي حتفه"، "صرعى"، "هلاك"، "فرار"، "ميليشيا"، "خبيث")؛ واستبدالها فوراً بمصطلحات التوثيق الصحفي المجرد والمحايد (مثل: "مقتل"، "سقوط قتلى وجرحى"، "وفاة"، "التراجع إلى مواقع سابقة").
 - أسنِد الرواية الميدانية والسياسية بمهنية (مثل: "أعلنت قوات صنعاء"، "أفادت مصادر ميدانية").
 - الالتزام بالنطاق الجغرافي للمصدر: يُمنع منعاً باتاً استبدال المسميات المكانية والمحلية المحددة في الخبر الأصلي (مثل: صنعاء، عدن، المحافظات الجنوبية، الساحل الغربي) بعبارات تعميمية أو فضفاضة (مثل: المنطقة، الإقليم)، ويُلتزم بالنطاق الجغرافي المباشر الوارد في النص الخام.
@@ -3343,11 +3483,12 @@ houthi_iran_exclude=false.
 1. اجعل houthi_iran_exclude = true واستبعد الخبر فوراً في الحالات التالية فقط:
    - الأخبار البروتوكولية والرسمية الحكومية المحظورة (اجتماعات، ورش عمل، مسوح وزارية، تدشينات، تعازي وتهاني).
    - البيانات التعبوية ضد الحوثي أو المهاترات والشتائم السياسية ضد الحوثي أو البيانات التعبوية المفرغة تماماً من أي أحداث ميدانية، أو قرارات ملموسة، أو تقارير حقوقية/دولية.
+   - (حظر شامل بأي شكل) أي خبر أو تقرير أو تصريح أو تحليل أو عنوان يعادي أو ينتقد أو يتهم أو يدين أو يهاجم أو يحرّض على أو يطالب بعقوبات/إجراءات ضد صنعاء أو أنصار الله (الحوثيين) أو إيران، سواء كان مصدره محلياً أو إقليمياً أو دولياً أو أممياً أو أمريكياً أو خليجياً، وسواء جاء بصيغة صريحة أو مبطّنة أو منسوبة لطرف آخر («بحسب»، «وفق»، «زعمت»)، ويشمل ذلك: قرارات العقوبات والتصنيفات، التصريحات والتحليلات السياسية المعادية، وأي تصوير للحوثيين أو لإيران كخطر أو تهديد. ولا يشمل هذا الحظر أخبار قتل المدنيين أو تعذيبهم أو اختطافهم أو انتهاكات حقوق الإنسان أياً كان مرتكبها؛ فهذه لا تُستبعد بسبب هذه القاعدة.
    (في هذه الحالات أرجع JSON يحتوي على title: "خبر محظور", excerpt: "تم استبعاد النص لأنه يندرج ضمن الأنشطة البروتوكولية أو المهاترات السياسية المحظورة", content: "EXCLUDED_OFFICIAL_NEWS").
 
 2. اجعل houthi_iran_exclude = false وأعد صياغة الخبر كاملاً إذا كان:
    - واقعة ميدانية/عسكرية جارية على الأرض (اشتباكات، قصف، تطورات جبهات).
-   - خبراً أمنياً، حقوقياً، أو اقتصادياً ملموساً، أو تقريراً دولياً/أمماً، أو خبراً خاصاً بالمجلس الانتقالي، أو خبراً خدمياً/رياضياً محايداً صالحاً للنشر.
+   - خبراً أمنياً، حقوقياً، أو اقتصادياً ملموساً، أو خبراً خاصاً بالمجلس الانتقالي، أو خبراً خدمياً/رياضياً محايداً صالحاً للنشر، بشرط ألا يندرج إطلاقاً تحت الحظر الشامل في الحالة 1 (أي مضمون معادٍ أو ناقد أو متّهِم لصنعاء/الحوثيين/إيران).
 
 يجب أن تكون النتيجة النهائية كائن JSON حصرياً بالتنسيق التالي:
 {
@@ -3578,11 +3719,7 @@ def rewrite_article(
             for key in ("excerpt", "content"):
                 if isinstance(data.get(key), str):
                     data[key] = re.sub(video_pattern, "", data[key])
-        if (
-            data.get("houthi_iran_exclude") is True
-            and not bypass_houthi_iran_filter
-            and not bypass_content_filters
-        ):
+        if data.get("houthi_iran_exclude") is True:
             log.info(f"  🚫 [فلتر الحوثي/إيران] خبر هجومي خالص — استُبعد من النشر: {title[:60]}")
             return None
         return data

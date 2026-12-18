@@ -1,3 +1,4 @@
+import re
 import fcntl
 import os
 import sys
@@ -42,6 +43,7 @@ from janoub_news_bot import (
     get_recent_published_titles,
     log_published_title,
     check_similar_published_title_db,
+    check_similar_published_article_db,
     load_blocked_links,
     save_blocked_link,
     collect_recent_items,
@@ -134,6 +136,47 @@ def _is_blocked_auto_topic(it: dict) -> bool:
     else:
         keywords = BLOCKED_AUTO_TOPIC_KEYWORDS
     return any(kw in text for kw in keywords)
+
+
+# 🚫 فلتر حتمي (قبل أي استدعاء للنموذج) لمضمون معادٍ لصنعاء/الحوثي/إيران.
+# يُطبَّق على كل المصادر بما فيها تيليجرام، ويُكمّل فلتر البرومبت ولا يستبدله.
+# مصمَّم بحذر كي لا يحجب أخباراً أخرى:
+#   - العبارات «الصريحة»: تكفي واحدة منها لحجب الخبر.
+#   - العبارات «الملتبسة»: لا تحجب إلا إذا ظهرت منها عبارتان مختلفتان على الأقل،
+#     وإلا يُترك الحكم للنموذج (houthi_iran_exclude) فلا تُحجب أخبار عادية.
+HOUTHI_IRAN_HOSTILE_STRONG = [
+    "الحوثي الإرهابي", "الحوثيين الإرهابيين",
+    "الجماعة الحوثية الإرهابية", "الانقلابيين الحوثيين", "انقلاب الحوثي",
+    "مليشيا إيران", "ميليشيا إيران", "النظام الإيراني الإرهابي", "إيران الإرهابية",
+    "الدعم الإيراني للحوثي", "دعم إيران للحوثي", "خبراء إيرانيين", "تهريب أسلحة إيرانية",
+    "عقوبات على الحوثي", "عقوبات على إيران", "تصنيف الحوثي",
+    "في صفوف جماعة الحوثي", "في صفوف الحوثي", "في صفوف الحوثيين", "في صفوف المليشيا",
+    "تجنيد لصالح الحوثي", "تجنيدهم لصالح الحوثي", "خلايا حوثية", "خلية حوثية",
+    "معسكرات تدريب حوثية", "تخادم مع الحوثيين", "تخادم مع الحوثي",
+]
+HOUTHI_IRAN_HOSTILE_WEAK = [
+    "المليشيا الحوثية", "الميليشيا الحوثية", "مليشيات الحوثي", "ميليشيات الحوثي",
+    "مليشيا الحوثي", "ميليشيا الحوثي",
+    "الهجمات الحوثية", "هجمات الحوثيين", "التصعيد الحوثي", "التهديد الحوثي",
+    "التهديدات الحوثية", "الخطر الحوثي", "المخاطر الحوثية", "الإرهاب الحوثي",
+    "دعم حوثي", "تعاون بين الحوثيين", "صلات بين الحوثيين", "صلات مع الحوثيين",
+    "تعاون مع الحوثيين", "ارتباط الحوثيين", "شبكات تجنيد", "شبكات الاستقطاب",
+    "مزاعم", "تقارير غير مؤكدة", "تقاطع مصالح",
+]
+# العبارات الملتبسة الأخيرة (مزاعم...) لا تُحسب وحدها: يلزم معها عبارة حوثية/إيرانية ملتبسة أخرى.
+_WEAK_GENERIC = {"مزاعم", "تقارير غير مؤكدة", "تقاطع مصالح"}
+
+
+def _is_houthi_iran_hostile(it: dict) -> bool:
+    text = f"{it.get('title', '')} {it.get('raw_body', '')}"
+    if any(kw in text for kw in HOUTHI_IRAN_HOSTILE_STRONG):
+        return True
+    hits = {kw for kw in HOUTHI_IRAN_HOSTILE_WEAK if kw in text}
+    # لا نحسب عبارة محتواة داخل عبارة أخرى مطابقة (كي لا تُعدّ الواحدة مرتين)
+    hits = {kw for kw in hits if not any(kw != other and kw in other for other in hits)}
+    specific = hits - _WEAK_GENERIC
+    # عبارتان ملتبستان مختلفتان على الأقل، إحداهما خاصة بالحوثي/إيران
+    return len(hits) >= 2 and len(specific) >= 1
 
 
 def _log_source_counts(label: str, items: list[dict]) -> None:
@@ -372,6 +415,10 @@ def run():
         )
     _log_source_counts("بعد استبعاد الأخبار المتشابهة", new_items)
 
+    hostile_count = sum(1 for it in new_items if _is_houthi_iran_hostile(it))
+    if hostile_count:
+        new_items = [it for it in new_items if not _is_houthi_iran_hostile(it)]
+        log.info(f"🚫 استُبعد {hostile_count} خبر (مضمون معادٍ لصنعاء/الحوثي/إيران).")
     blocked_topic_count = sum(1 for it in new_items if _is_blocked_auto_topic(it))
     if blocked_topic_count:
         new_items = [it for it in new_items if not _is_blocked_auto_topic(it)]
@@ -441,7 +488,7 @@ def run():
                     it["title"],
                     it["raw_body"],
                     post_category,
-                    bypass_houthi_iran_filter=bool(it.get("_telegram_source")),
+                    bypass_houthi_iran_filter=False,
                     bypass_content_filters=bool(it.get("_telegram_source")),
                     video_url=it.get("_telegram_video_url") if it.get("_telegram_source") else None,
                 )
@@ -468,14 +515,14 @@ def run():
         # (recent_published/remove_duplicate_news بالأعلى يفحصان فقط داخل هذا
         # الجهاز)، فيمسك التكرار حتى لو شُغّل البوت من جهاز آخر أو انحذف/تأخر
         # تحديث السجل المحلي.
-        dup_match = check_similar_published_title_db(final_title)
+        dup_match = check_similar_published_article_db(final_title, final_excerpt, final_content)
         if dup_match:
             if it.get("_telegram_video_url") or it.get("_telegram_photo_file_id"):
                 it["_duplicate_match_title"] = dup_match["title"]
                 if _process_duplicate_telegram_media([it]):
                     telegram_retry_required = True
             log.info(
-                f"  🔁 تخطي — يشابه خبراً منشوراً سابقاً (تشابه "
+                f"  🔁 تخطي — يشابه خبراً منشوراً سابقاً (تشابه {dup_match.get('method', '')} "
                 f"{dup_match['similarity_score']:.0%}): «{dup_match['title'][:60]}»"
             )
             duplicate_count += 1
